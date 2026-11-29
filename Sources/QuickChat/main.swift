@@ -1,4 +1,4 @@
-// QuickChat: Option+Space shows a floating ChatGPT window rendered by the owner's own Brave session.
+// QuickChat: Option+Space shows a floating ChatGPT window, rendered by QuickChat's own web view.
 import AppKit
 import Carbon.HIToolbox
 import ServiceManagement
@@ -8,9 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let overlay = OverlayController()
     private var statusItem: NSStatusItem!
     private var hotKey: EventHotKeyRef?
-    private var terminationSignal: DispatchSourceSignal?
     private var busy = false
-    private var shuttingDown = false
 
     func applicationDidFinishLaunching(_ note: Notification) {
         if let id = Bundle.main.bundleIdentifier, NSRunningApplication.runningApplications(withBundleIdentifier: id).count > 1 {
@@ -32,40 +30,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         registerLoginItem()
 
-        // `kill` and logout go through the same shutdown as Quit, so the ChatGPT tab is closed.
-        signal(SIGTERM, SIG_IGN)
-        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        // terminate(_:) waits in a nested run loop for the shutdown task, which runs on the main queue. Called from
-        // inside a main-queue block it would wait forever, so it is handed to the run loop instead.
-        source.setEventHandler { RunLoop.main.perform { NSApp.terminate(nil) } }
-        source.resume()
-        terminationSignal = source
-
-        // Have ChatGPT loaded before the first press, now or as soon as Brave is up. This never starts Brave.
-        NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
-        ) { [overlay] note in
-            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            guard app?.bundleIdentifier == BraveEndpoint.bundleId else { return }
-            Task { await overlay.preload(waitingUpTo: 30) }
-        }
-        Task { await overlay.preload(waitingUpTo: 0) }
+        Task { await overlay.load() }
     }
 
     /// Opening QuickChat again while it runs does the same as the shortcut.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         toggle()
         return false
-    }
-
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if shuttingDown { return .terminateLater }
-        shuttingDown = true
-        Task {
-            await overlay.shutdown()
-            NSApp.reply(toApplicationShouldTerminate: true)
-        }
-        return .terminateLater
     }
 
     @objc func toggle() {
@@ -78,7 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// One action at a time; presses that arrive while one is in flight are dropped.
     private func run(_ action: @escaping () async throws -> Void) {
-        guard !busy, !shuttingDown else { return }
+        guard !busy else { return }
         busy = true
         Task {
             defer { busy = false }
@@ -126,4 +97,14 @@ MainActor.assumeIsolated {
     app.delegate = delegate
     app.setActivationPolicy(.accessory)
     app.run()
+}
+
+struct LauncherError: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
+}
+
+func log(_ line: String) {
+    let time = Date().formatted(date: .omitted, time: .standard)
+    FileHandle.standardError.write(Data("\(time) \(line)\n".utf8))
 }

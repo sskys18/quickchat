@@ -1,141 +1,152 @@
-// Shows and hides the floating ChatGPT overlay and keeps the one ChatGPT tab behind it loaded.
+// Owns the floating ChatGPT panel and the web view inside it. The page stays loaded while hidden, so the
+// conversation and any unsent text survive every show and hide.
 import AppKit
+import WebKit
+
+/// Why the panel went away.
+enum HideReason: String {
+    case toggle
+    case escape
+    case blur
+}
+
+/// A borderless-looking floating panel that can take keyboard focus without activating QuickChat.
+private final class OverlayPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
 
 @MainActor
-final class OverlayController {
-    private var page: BravePage?
-    private var preparing: Task<BravePage, Error>?
-    private var stopped = false
-    /// The app the owner was in when the overlay was shown; it gets focus back when the overlay is dismissed.
-    private var previousApp: NSRunningApplication?
+final class OverlayController: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
+    private let panel: OverlayPanel
+    private let webView: WKWebView
+    private var escapeMonitor: Any?
 
-    /// Loads ChatGPT ahead of the first press so opening is immediate. Never starts Brave: it waits up to
-    /// `seconds` for Brave's debugging endpoint and does nothing if it does not appear.
-    func preload(waitingUpTo seconds: Int) async {
-        for remaining in stride(from: seconds, through: 0, by: -1) {
-            if stopped { return }
-            if await BraveEndpoint.isReachable() {
-                do { _ = try await readyPage() } catch { log("preload: \(error)") }
-                return
-            }
-            if remaining > 0 { try? await Task.sleep(nanoseconds: 1_000_000_000) }
-        }
+    override init() {
+        let config = WKWebViewConfiguration()
+        // The default store persists to QuickChat's own container, so the ChatGPT login survives restarts.
+        config.websiteDataStore = .default()
+        // A plain WKWebView user agent lacks the Safari token; some sign-in pages refuse it.
+        config.applicationNameForUserAgent = "Version/18.0 Safari/605.1.15"
+        config.userContentController.addUserScript(WKUserScript(
+            source: PageScripts.keepEffortLocal, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        webView = WKWebView(frame: .zero, configuration: config)
+        panel = OverlayPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 640),
+            styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
+            backing: .buffered, defer: false)
+        super.init()
+        panel.title = "QuickChat"
+        panel.titlebarAppearsTransparent = true
+        panel.titleVisibility = .hidden
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.setFrameAutosaveName("QuickChatPanel")
+        panel.contentView = webView
+        panel.delegate = self
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        if !panel.setFrameUsingName("QuickChatPanel") { panel.center() }
+    }
+
+    /// Loads ChatGPT in Chat mode so the first press is immediate.
+    func load() async {
+        let cookie = HTTPCookie(properties: [
+            .domain: "chatgpt.com", .path: "/", .name: "codex_composer_mode", .value: "chat", .secure: "TRUE",
+            .expires: Date().addingTimeInterval(31_536_000),
+        ])!
+        await webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
+        webView.load(URLRequest(url: URL(string: "https://chatgpt.com/")!))
     }
 
     func toggle() async throws {
-        // Hiding must work whatever state the page is in, so it comes before any readiness check.
-        if let page, !page.isClosed, try await page.evaluate(PageScripts.hideIfShown) as? Bool == true { return }
-        try await BraveEndpoint.ensureAvailable()
-        try await show(on: try await readyPage())
+        if panel.isVisible { hide(.toggle); return }
+        try await show()
     }
 
-    /// Starts a new conversation with ChatGPT's own control, then shows the overlay if it is hidden.
+    /// Starts a new conversation with ChatGPT's own control, then shows the panel if it is hidden.
     func newChat() async throws {
-        try await BraveEndpoint.ensureAvailable()
-        let page = try await readyPage()
-        _ = try await page.evaluate(PageScripts.newChat)
-        try await show(on: page)
+        if !panel.isVisible { try await show() }
+        _ = try await webView.callAsyncJavaScript(PageScripts.newChat, contentWorld: .page)
     }
 
-    /// Closes the tab QuickChat created, including one that is still being created. Called when the launcher quits.
-    /// A window Brave does not confirm closed is found by its name and closed on the next start.
-    func shutdown() async {
-        stopped = true
-        let creating = preparing
-        let current = page
-        page = nil
-        _ = await current?.close()
-        // A creation in flight sees `stopped` and closes its own tab; wait for it so nothing is left behind.
-        _ = try? await creating?.value
-    }
-
-    private func show(on page: BravePage) async throws {
-        // Typing needs Brave to be the active app; the overlay window itself already floats above other apps.
-        // Brave is activated before the overlay opens so the overlay gets keyboard focus as it appears.
-        let frontmost = NSWorkspace.shared.frontmostApplication
-        previousApp = frontmost?.bundleIdentifier == BraveEndpoint.bundleId ? nil : frontmost
-        NSRunningApplication.runningApplications(withBundleIdentifier: BraveEndpoint.bundleId).first?.activate()
+    private func show() async throws {
         let started = Date()
-        do {
-            guard try await page.evaluate(PageScripts.show) as? String == "shown" else {
-                throw LauncherError("ChatGPT page did not show the overlay.")
-            }
-        } catch {
-            // If the page already reported the overlay hidden, focus has been handed back and this is nil.
-            previousApp?.activate()
-            previousApp = nil
-            throw error
-        }
-        log("overlay shown in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+        panel.makeKeyAndOrderFront(nil)
+        installEscapeMonitor()
+        // Signed out or still loading: show the page as it is, so the owner can sign in or watch it load.
+        let state = PageState(reported: try? await webView.callAsyncJavaScript(PageScripts.prepare, contentWorld: .page))
+        if state == .ready { _ = try? await webView.callAsyncJavaScript(PageScripts.focusComposer, contentWorld: .page) }
+        log("panel shown (\(state.rawValue)) in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
     }
 
-    private func overlayHidden(_ reason: HideReason) {
-        log("overlay hidden (\(reason.rawValue))")
-        let app = previousApp
-        previousApp = nil
-        guard reason.restoresPreviousApp,
-              NSWorkspace.shared.frontmostApplication?.bundleIdentifier == BraveEndpoint.bundleId
-        else { return }
-        app?.activate()
+    private func hide(_ reason: HideReason) {
+        guard panel.isVisible else { return }
+        removeEscapeMonitor()
+        panel.orderOut(nil)
+        log("panel hidden (\(reason.rawValue))")
     }
 
-    /// The launcher's tab, loaded, signed in, in Chat mode with Instant effort.
-    private func readyPage() async throws -> BravePage {
-        let page = try await ownedPage()
-        for _ in 0..<120 {
-            let state: PageState
-            do {
-                state = PageState(reported: try await page.evaluate(PageScripts.prepare))
-            } catch {
-                // A navigation in flight makes one evaluation fail; a closed connection will not recover.
-                if page.isClosed { throw error }
-                state = .loading
+    /// Escape hides the panel unless one of ChatGPT's own menus or dialogs is open; then the page gets it.
+    private func installEscapeMonitor() {
+        guard escapeMonitor == nil else { return }
+        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.keyCode == 53, event.window === self.panel else { return event }
+            Task { @MainActor in
+                let popup = try? await self.webView.callAsyncJavaScript(
+                    "return !!document.querySelector('[role=\"menu\"], [role=\"dialog\"], [role=\"listbox\"]')",
+                    contentWorld: .page)
+                if popup as? Bool != true { self.hide(.escape) }
             }
-            switch state {
-            case .ready: return page
-            case .signIn: throw LauncherError.signInNeeded
-            case .loading: try await Task.sleep(nanoseconds: 250_000_000)
-            }
+            return event
         }
-        throw LauncherError("ChatGPT did not finish loading in Brave.")
     }
 
-    private func ownedPage() async throws -> BravePage {
-        if stopped { throw LauncherError("QuickChat is quitting.") }
-        if let page, !page.isClosed { return page }
-        let creation = preparing ?? Task { try await createAndAdopt() }
-        preparing = creation
-        let adopted = try await creation.value
-        // Every caller that waited on the same creation checks again: the launcher may have begun quitting, or the
-        // tab may have been lost, while it waited.
-        if stopped || adopted.isClosed { throw LauncherError("The ChatGPT tab is no longer available.") }
-        return adopted
+    private func removeEscapeMonitor() {
+        if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
+        escapeMonitor = nil
     }
 
-    /// Creates the tab and takes ownership of it, or closes it if it cannot be used.
-    private func createAndAdopt() async throws -> BravePage {
-        defer { preparing = nil }
-        let created = try await BravePage.create()
-        if stopped || created.isClosed {
-            _ = await created.close()
-            throw LauncherError("The ChatGPT tab was closed while it was loading.")
-        }
-        log("created tab \(created.targetId)")
-        created.onGone = { [weak self, weak created] in
-            guard let self, let created, self.page === created else { return }
-            log("lost tab \(created.targetId)")
-            self.page = nil
-            self.previousApp = nil
-            Task {
-                // The connection can drop while the tab lives on. Only open another once Brave confirms this one
-                // is gone; otherwise its named window is closed before the next tab is created.
-                guard await created.close() else { return }
-                // Reload right away while Brave is still there, so the next press does not wait for it.
-                await self.preload(waitingUpTo: 0)
-            }
-        }
-        created.onHidden = { [weak self] reason in self?.overlayHidden(reason) }
-        page = created
-        return created
+    // MARK: NSWindowDelegate
+
+    func windowDidResignKey(_ notification: Notification) { hide(.blur) }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        hide(.toggle)
+        return false
+    }
+
+    // MARK: WKNavigationDelegate, WKUIDelegate
+
+    /// ChatGPT and its sign-in pages stay in the panel; any other link opens in the default browser.
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        guard let url = action.request.url, action.targetFrame?.isMainFrame ?? true,
+              action.navigationType == .linkActivated, !Self.staysInPanel(url)
+        else { return .allow }
+        NSWorkspace.shared.open(url)
+        return .cancel
+    }
+
+    /// Pages that ask for a new window (sign-in popups, links with target=_blank) load in place or in the browser.
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard let url = action.request.url else { return nil }
+        if Self.staysInPanel(url) { webView.load(action.request) } else { NSWorkspace.shared.open(url) }
+        return nil
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        log("web content process ended; reloading")
+        webView.reload()
+    }
+
+    /// Hosts that belong to ChatGPT or its sign-in flow.
+    nonisolated static func staysInPanel(_ url: URL) -> Bool {
+        guard url.scheme == "https", let host = url.host else { return false }
+        return ["chatgpt.com", "openai.com", "auth0.com", "accounts.google.com", "appleid.apple.com", "login.live.com",
+                "login.microsoftonline.com"]
+            .contains { host == $0 || host.hasSuffix("." + $0) }
     }
 }
