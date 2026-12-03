@@ -10,5 +10,7 @@ APP=build/QuickChat.app
 mkdir -p "$APP/Contents/MacOS"
 cp .build/release/QuickChat "$APP/Contents/MacOS/"
 cp Info.plist "$APP/Contents/"
-codesign --force --sign - "$APP"
+# A stable identity keeps the keychain grant for WebKit's "QuickChat WebCrypto Master Key" across rebuilds;
+# ad-hoc signing changes the code identity every build and re-prompts for the login keychain password.
+codesign --force --sign "Apple Development: jcs25822@gmail.com (598HZWGAXK)" "$APP"
 echo "built $APP"

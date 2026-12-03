@@ -74,12 +74,23 @@ final class OverlayController: NSObject, WKNavigationDelegate, WKUIDelegate, NSW
 
     private func show() async throws {
         let started = Date()
+        placeOnMouseScreen()
         panel.makeKeyAndOrderFront(nil)
         installEscapeMonitor()
         // Signed out or still loading: show the page as it is, so the owner can sign in or watch it load.
         let state = PageState(reported: try? await webView.callAsyncJavaScript(PageScripts.prepare, contentWorld: .page))
         if state == .ready { _ = try? await webView.callAsyncJavaScript(PageScripts.focusComposer, contentWorld: .page) }
         log("panel shown (\(state.rawValue)) in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+    }
+
+    /// Opens on the screen under the pointer; the saved frame alone reopens it on whichever display it last used.
+    private func placeOnMouseScreen() {
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main,
+              !screen.visibleFrame.contains(panel.frame) else { return }
+        let area = screen.visibleFrame
+        let w = min(panel.frame.width, area.width), h = min(panel.frame.height, area.height)
+        panel.setFrame(NSRect(x: area.midX - w / 2, y: area.midY - h / 2, width: w, height: h), display: false)
     }
 
     private func hide(_ reason: HideReason) {
