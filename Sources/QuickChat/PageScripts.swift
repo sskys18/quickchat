@@ -96,6 +96,11 @@ enum PageScripts {
     """#
 
     /// Function body for `callAsyncJavaScript`. Presses ChatGPT's own New chat control and focuses the composer.
+    static let composerHasText = #"""
+    const composer = document.querySelector('div.ProseMirror[contenteditable="true"]');
+    return !!composer && composer.innerText.trim() !== '';
+    """#
+
     static let newChat = #"""
     const controls = [...document.querySelectorAll('button, a')].filter(e => (e.getAttribute('aria-label') || e.innerText || '').trim() === 'New chat');
     const control = controls.find(e => e.getBoundingClientRect().width > 0) ?? controls[0];

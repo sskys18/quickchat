@@ -1,6 +1,6 @@
 # QuickChat
 
-Option+Space shows a small floating ChatGPT window. Press it again, press Escape, or click elsewhere to hide it. The conversation and any unsent text stay as they were.
+Option+Space shows a small floating ChatGPT window. Press it again, press Escape, or click elsewhere to hide it. The conversation and any unsent text stay as they were. If the panel stayed hidden for 10 minutes or more, it opens on a new chat instead, unless unsent text is still in the composer.
 
 ## How it works
 

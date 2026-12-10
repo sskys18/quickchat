@@ -21,4 +21,11 @@ final class LauncherTests: XCTestCase {
             XCTAssertFalse(OverlayController.staysInPanel(URL(string: bad)!), bad)
         }
     }
+
+    func testFreshChatOnlyAfterLongHide() {
+        let now = Date()
+        XCTAssertFalse(OverlayController.wantsFreshChat(hiddenAt: nil, now: now))
+        XCTAssertFalse(OverlayController.wantsFreshChat(hiddenAt: now.addingTimeInterval(-599), now: now))
+        XCTAssertTrue(OverlayController.wantsFreshChat(hiddenAt: now.addingTimeInterval(-600), now: now))
+    }
 }

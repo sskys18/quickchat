@@ -20,6 +20,9 @@ final class OverlayController: NSObject, WKNavigationDelegate, WKUIDelegate, NSW
     private let panel: OverlayPanel
     private let webView: WKWebView
     private var escapeMonitor: Any?
+    private var hiddenAt: Date?
+    /// Hidden at least this long, the next show starts a fresh conversation.
+    nonisolated static let freshChatAfter: TimeInterval = 10 * 60
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -79,8 +82,15 @@ final class OverlayController: NSObject, WKNavigationDelegate, WKUIDelegate, NSW
         installEscapeMonitor()
         // Signed out or still loading: show the page as it is, so the owner can sign in or watch it load.
         let state = PageState(reported: try? await webView.callAsyncJavaScript(PageScripts.prepare, contentWorld: .page))
-        if state == .ready { _ = try? await webView.callAsyncJavaScript(PageScripts.focusComposer, contentWorld: .page) }
-        log("panel shown (\(state.rawValue)) in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+        let fresh = Self.wantsFreshChat(hiddenAt: hiddenAt, now: started)
+        hiddenAt = nil
+        if state == .ready {
+            // A draft left in the composer counts as ongoing work, so it is never discarded.
+            let draft = (try? await webView.callAsyncJavaScript(PageScripts.composerHasText, contentWorld: .page)) as? Bool
+            let script = fresh && draft == false ? PageScripts.newChat : PageScripts.focusComposer
+            _ = try? await webView.callAsyncJavaScript(script, contentWorld: .page)
+        }
+        log("panel shown (\(state.rawValue)\(fresh ? ", fresh chat" : "")) in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
     }
 
     /// Opens on the screen under the pointer; the saved frame alone reopens it on whichever display it last used.
@@ -97,6 +107,7 @@ final class OverlayController: NSObject, WKNavigationDelegate, WKUIDelegate, NSW
         guard panel.isVisible else { return }
         removeEscapeMonitor()
         panel.orderOut(nil)
+        hiddenAt = Date()
         log("panel hidden (\(reason.rawValue))")
     }
 
@@ -151,6 +162,11 @@ final class OverlayController: NSObject, WKNavigationDelegate, WKUIDelegate, NSW
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         log("web content process ended; reloading")
         webView.reload()
+    }
+
+    nonisolated static func wantsFreshChat(hiddenAt: Date?, now: Date) -> Bool {
+        guard let hiddenAt else { return false }
+        return now.timeIntervalSince(hiddenAt) >= freshChatAfter
     }
 
     /// Hosts that belong to ChatGPT or its sign-in flow.
