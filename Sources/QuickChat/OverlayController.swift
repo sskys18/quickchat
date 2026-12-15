@@ -21,6 +21,9 @@ final class OverlayController: NSObject, WKNavigationDelegate, WKUIDelegate, NSW
     private let webView: WKWebView
     private var escapeMonitor: Any?
     private var hiddenAt: Date?
+    private var blankCheck: Task<Void, Never>?
+    private var retried = false
+    private lazy var retryButton = NSButton(title: "Reload ChatGPT", target: self, action: #selector(retryLoad))
     /// Hidden at least this long, the next show starts a fresh conversation.
     nonisolated static let freshChatAfter: TimeInterval = 10 * 60
 
@@ -48,6 +51,13 @@ final class OverlayController: NSObject, WKNavigationDelegate, WKUIDelegate, NSW
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.setFrameAutosaveName("QuickChatPanel")
         panel.contentView = webView
+        retryButton.isHidden = true
+        retryButton.translatesAutoresizingMaskIntoConstraints = false
+        webView.addSubview(retryButton)
+        NSLayoutConstraint.activate([
+            retryButton.centerXAnchor.constraint(equalTo: webView.centerXAnchor),
+            retryButton.centerYAnchor.constraint(equalTo: webView.centerYAnchor),
+        ])
         panel.delegate = self
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -79,6 +89,7 @@ final class OverlayController: NSObject, WKNavigationDelegate, WKUIDelegate, NSW
         let started = Date()
         placeOnMouseScreen()
         panel.makeKeyAndOrderFront(nil)
+        if !webView.isLoading && retryButton.isHidden { checkForBlankPage() }
         installEscapeMonitor()
         // Signed out or still loading: show the page as it is, so the owner can sign in or watch it load.
         let state = PageState(reported: try? await webView.callAsyncJavaScript(PageScripts.prepare, contentWorld: .page))
@@ -141,6 +152,62 @@ final class OverlayController: NSObject, WKNavigationDelegate, WKUIDelegate, NSW
     }
 
     // MARK: WKNavigationDelegate, WKUIDelegate
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        blankCheck?.cancel()
+        retryButton.isHidden = true
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        checkForBlankPage()
+    }
+
+    private func checkForBlankPage() {
+        blankCheck?.cancel()
+        blankCheck = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(8))
+                guard let self, !webView.isLoading, webView.url?.host == "chatgpt.com" else { return }
+                // A missing model picker alone does not mean the page is blank.
+                let result = try await webView.evaluateJavaScript("""
+                    document.readyState === 'complete' && !!document.body &&
+                    !document.body.innerText.trim() &&
+                    !document.querySelector('input, textarea, [contenteditable], iframe, button, video, canvas')
+                    """)
+                guard !Task.isCancelled, !webView.isLoading, let blank = result as? Bool else { return }
+                if !blank { retried = false; return }
+                log("empty ChatGPT document after load")
+                if retried { retryButton.isHidden = false; return }
+                retried = true
+                retryLoad()
+            } catch {
+                if !Task.isCancelled { log("blank page check failed: \((error as NSError).code)") }
+            }
+        }
+    }
+
+    @objc private func retryLoad() {
+        if webView.url?.host == "chatgpt.com" {
+            webView.reloadFromOrigin()
+        } else {
+            Task { await load() }
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        showLoadFailure(error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        showLoadFailure(error)
+    }
+
+    private func showLoadFailure(_ error: Error) {
+        let failure = error as NSError
+        guard failure.domain != NSURLErrorDomain || failure.code != NSURLErrorCancelled else { return }
+        log("navigation failed: \(failure.domain) \(failure.code)")
+        retryButton.isHidden = false
+    }
 
     /// ChatGPT and its sign-in pages stay in the panel; any other link opens in the default browser.
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
